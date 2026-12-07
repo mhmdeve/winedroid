@@ -12,6 +12,8 @@ const PROTO_ID_SIZE: usize = 12;
 const FIELD_ID_SIZE: usize = 8;
 const METHOD_ID_SIZE: usize = 8;
 const CLASS_DEF_SIZE: usize = 32;
+const SURROGATE_RANGE_START: u16 = 0xd800;
+const UNPAIRED_SURROGATE_BASE: u32 = 0xf_0000;
 const DEX_METADATA_CACHE_MAGIC: &[u8; 12] = b"WDDEXIDX0001";
 const DEX_METADATA_CACHE_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const DEX_METADATA_CACHE_FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -1398,9 +1400,21 @@ fn decode_mutf8_string(data: &[u8], expected_utf16_size: u32) -> Result<String> 
         )));
     }
 
-    String::from_utf16(&code_units).map_err(|error| {
-        WinedroidError::with_source("DEX MUTF-8 string is not valid UTF-16", error)
-    })
+    Ok(utf16_units_to_string(&code_units))
+}
+
+// cite: art utf.cc#ConvertModifiedUtf8ToUtf16, GetUtf16FromUtf8
+fn utf16_units_to_string(code_units: &[u16]) -> String {
+    char::decode_utf16(code_units.iter().copied())
+        .map(|decoded| {
+            decoded.unwrap_or_else(|error| unpaired_surrogate_char(error.unpaired_surrogate()))
+        })
+        .collect()
+}
+
+fn unpaired_surrogate_char(unit: u16) -> char {
+    char::from_u32(UNPAIRED_SURROGATE_BASE + u32::from(unit - SURROGATE_RANGE_START))
+        .unwrap_or(char::REPLACEMENT_CHARACTER)
 }
 
 fn require_mutf8_continuation(byte: u8, offset: usize) -> Result<()> {
@@ -2268,6 +2282,21 @@ mod tests {
             .expect("string should decode");
 
         assert_eq!(value, "😀");
+    }
+
+    // cite: art utf.cc#ConvertModifiedUtf8ToUtf16, GetUtf16FromUtf8
+    #[test]
+    fn decodes_mutf8_unpaired_surrogates_without_merging_distinct_strings() {
+        let high = decode_mutf8_string(&[0xed, 0xa0, 0x80], 1).expect("lone high should decode");
+        let low = decode_mutf8_string(&[0xed, 0xb0, 0x80], 1).expect("lone low should decode");
+        let high_then_ascii = decode_mutf8_string(&[0xed, 0xa0, 0x80, b'a'], 2)
+            .expect("lone high before ascii should decode");
+
+        assert_eq!(high.chars().count(), 1);
+        assert_eq!(low.chars().count(), 1);
+        assert_ne!(high, low);
+        assert_eq!(high_then_ascii.chars().count(), 2);
+        assert!(high_then_ascii.ends_with('a'));
     }
 
     #[test]
