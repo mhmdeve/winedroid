@@ -11,6 +11,10 @@ const RES_TABLE_TYPE_TYPE: u16 = 0x0201;
 const UTF8_FLAG: u32 = 0x0000_0100;
 const NO_ENTRY: u32 = 0xffff_ffff;
 const ENTRY_FLAG_COMPLEX: u16 = 0x0001;
+const ENTRY_FLAG_COMPACT: u16 = 0x0008;
+const TYPE_FLAG_SPARSE: u8 = 0x01;
+const TYPE_FLAG_OFFSET16: u8 = 0x02;
+const NO_ENTRY_OFFSET16: u16 = 0xffff;
 const VALUE_TYPE_REFERENCE: u8 = 0x01;
 const VALUE_TYPE_ATTRIBUTE: u8 = 0x02;
 const VALUE_TYPE_STRING: u8 = 0x03;
@@ -601,6 +605,156 @@ pub fn summarize_resource_table(data: &[u8]) -> Result<ResourceTableSummary> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryOffsetLayout {
+    Offsets32,
+    Offsets16,
+    Sparse,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TypeEntries {
+    layout: EntryOffsetLayout,
+    entry_count: u32,
+    offsets_start: usize,
+    entries_start: usize,
+    type_offset: usize,
+}
+
+impl TypeEntries {
+    // cite: frameworks-base ResourceTypes.h#ResTable_type, FLAG_SPARSE, FLAG_OFFSET16
+    fn read(data: &[u8], type_offset: usize, header: ChunkHeader) -> Result<Self> {
+        let flags = read_u8(data, type_offset + 9)?;
+        let layout = if flags & TYPE_FLAG_SPARSE != 0 {
+            EntryOffsetLayout::Sparse
+        } else if flags & TYPE_FLAG_OFFSET16 != 0 {
+            EntryOffsetLayout::Offsets16
+        } else {
+            EntryOffsetLayout::Offsets32
+        };
+
+        Ok(Self {
+            layout,
+            entry_count: read_u32(data, type_offset + 12)?,
+            offsets_start: type_offset + header.header_size as usize,
+            entries_start: read_u32(data, type_offset + 16)? as usize,
+            type_offset,
+        })
+    }
+
+    // cite: frameworks-base TypeWrappers.cpp#TypeVariant::iterator::operator*
+    // cite: frameworks-base ResourceTypes.h#ResTable_sparseTypeEntry, offset_from16
+    fn slot(&self, data: &[u8], position: u32) -> Result<Option<(u32, usize)>> {
+        let position_index = position as usize;
+
+        match self.layout {
+            EntryOffsetLayout::Offsets32 => {
+                let slot_offset = self.offsets_start + position_index * 4;
+                require_range(data, slot_offset, 4, "resource entry offset")?;
+                let entry_offset = read_u32(data, slot_offset)?;
+
+                if entry_offset == NO_ENTRY {
+                    return Ok(None);
+                }
+
+                self.entry_base(entry_offset as usize)
+                    .map(|entry_base| Some((position, entry_base)))
+            }
+            EntryOffsetLayout::Offsets16 => {
+                let slot_offset = self.offsets_start + position_index * 2;
+                require_range(data, slot_offset, 2, "resource entry offset")?;
+                let entry_offset = read_u16(data, slot_offset)?;
+
+                if entry_offset == NO_ENTRY_OFFSET16 {
+                    return Ok(None);
+                }
+
+                self.entry_base(usize::from(entry_offset) * 4)
+                    .map(|entry_base| Some((position, entry_base)))
+            }
+            EntryOffsetLayout::Sparse => {
+                let slot_offset = self.offsets_start + position_index * 4;
+                require_range(data, slot_offset, 4, "sparse resource entry offset")?;
+                let entry_index = u32::from(read_u16(data, slot_offset)?);
+                let entry_offset = usize::from(read_u16(data, slot_offset + 2)?) * 4;
+
+                self.entry_base(entry_offset)
+                    .map(|entry_base| Some((entry_index, entry_base)))
+            }
+        }
+    }
+
+    // cite: frameworks-base TypeWrappers.cpp#TypeVariant::iterator::operator*
+    fn find(&self, data: &[u8], entry_index: u32) -> Result<Option<usize>> {
+        if self.layout != EntryOffsetLayout::Sparse {
+            if entry_index >= self.entry_count {
+                return Ok(None);
+            }
+
+            return Ok(self
+                .slot(data, entry_index)?
+                .map(|(_, entry_base)| entry_base));
+        }
+
+        let mut low = 0u32;
+        let mut high = self.entry_count;
+
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let Some((found_index, entry_base)) = self.slot(data, middle)? else {
+                return Ok(None);
+            };
+
+            match found_index.cmp(&entry_index) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return Ok(Some(entry_base)),
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn entry_base(&self, entry_offset: usize) -> Result<usize> {
+        self.type_offset
+            .checked_add(self.entries_start)
+            .and_then(|value| value.checked_add(entry_offset))
+            .ok_or_else(|| WinedroidError::new("resource entry offset overflow"))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EntryHeader {
+    key_index: u32,
+    flags: u16,
+    compact_value: Option<(u8, u32)>,
+}
+
+// cite: frameworks-base ResourceTypes.h#ResTable_entry, FLAG_COMPACT, is_compact, key, value
+fn read_entry_header(data: &[u8], entry_base: usize) -> Result<EntryHeader> {
+    require_range(data, entry_base, 8, "resource entry")?;
+
+    let flags = read_u16(data, entry_base + 2)?;
+
+    if flags & ENTRY_FLAG_COMPACT != 0 {
+        let key_index = u32::from(read_u16(data, entry_base)?);
+        let data_type = (flags >> 8) as u8;
+        let value = read_u32(data, entry_base + 4)?;
+
+        return Ok(EntryHeader {
+            key_index,
+            flags,
+            compact_value: Some((data_type, value)),
+        });
+    }
+
+    Ok(EntryHeader {
+        key_index: read_u32(data, entry_base + 4)?,
+        flags,
+        compact_value: None,
+    })
+}
+
 // cite: frameworks-base ResourceTypes.h#ResTable_type, ResTable_entry
 fn collect_id_names_in_type(
     data: &[u8],
@@ -629,25 +783,13 @@ fn collect_id_names_in_type(
         return Ok(());
     }
 
-    let entry_count = read_u32(data, type_offset + 12)?;
-    let entries_start = read_u32(data, type_offset + 16)? as usize;
+    let entries = TypeEntries::read(data, type_offset, header)?;
 
-    for entry_index in 0..entry_count {
-        let entry_offset_offset =
-            type_offset + header.header_size as usize + entry_index as usize * 4;
-        require_range(data, entry_offset_offset, 4, "resource entry offset")?;
-        let entry_offset = read_u32(data, entry_offset_offset)?;
-
-        if entry_offset == NO_ENTRY {
+    for position in 0..entries.entry_count {
+        let Some((entry_index, entry_base)) = entries.slot(data, position)? else {
             continue;
-        }
-
-        let entry_base = type_offset
-            .checked_add(entries_start)
-            .and_then(|value| value.checked_add(entry_offset as usize))
-            .ok_or_else(|| WinedroidError::new("resource entry offset overflow"))?;
-        require_range(data, entry_base, 8, "resource entry")?;
-        let key_index = read_u32(data, entry_base + 4)?;
+        };
+        let key_index = read_entry_header(data, entry_base)?.key_index;
         let key_name = key_strings.required(key_index)?;
         let resource_id = (package_id << 24) | (u32::from(type_id) << 16) | entry_index;
 
@@ -1126,31 +1268,19 @@ fn find_resource_id_in_type(
         return Ok(None);
     }
 
-    let entry_count = read_u32(data, type_offset + 12)?;
-    let entries_start = read_u32(data, type_offset + 16)? as usize;
+    let entries = TypeEntries::read(data, type_offset, header)?;
 
-    for entry_index in 0..entry_count {
-        let entry_offset_offset =
-            type_offset + header.header_size as usize + entry_index as usize * 4;
-        require_range(data, entry_offset_offset, 4, "resource entry offset")?;
-        let entry_offset = read_u32(data, entry_offset_offset)?;
-
-        if entry_offset == NO_ENTRY {
+    for position in 0..entries.entry_count {
+        let Some((entry_index, entry_base)) = entries.slot(data, position)? else {
             continue;
-        }
-
-        let entry_base = type_offset
-            .checked_add(entries_start)
-            .and_then(|value| value.checked_add(entry_offset as usize))
-            .ok_or_else(|| WinedroidError::new("resource entry offset overflow"))?;
-        require_range(data, entry_base, 8, "resource entry")?;
+        };
         if entry_base >= type_end {
             return Err(WinedroidError::new(format!(
                 "resource entry index {entry_index} starts outside its type chunk"
             )));
         }
 
-        let key_index = read_u32(data, entry_base + 4)?;
+        let key_index = read_entry_header(data, entry_base)?.key_index;
         let key_name = key_strings.required(key_index)?;
         if key_name == target_key_name {
             return Ok(Some(
@@ -1229,23 +1359,12 @@ fn collect_file_resources_in_type(
         )));
     }
 
-    let entry_count = read_u32(data, type_offset + 12)?;
-    let entries_start = read_u32(data, type_offset + 16)? as usize;
+    let entries = TypeEntries::read(data, type_offset, header)?;
 
-    for entry_index in 0..entry_count {
-        let entry_offset_offset =
-            type_offset + header.header_size as usize + entry_index as usize * 4;
-        require_range(data, entry_offset_offset, 4, "resource entry offset")?;
-        let entry_offset = read_u32(data, entry_offset_offset)?;
-
-        if entry_offset == NO_ENTRY {
+    for position in 0..entries.entry_count {
+        let Some((entry_index, entry_base)) = entries.slot(data, position)? else {
             continue;
-        }
-
-        let entry_base = type_offset
-            .checked_add(entries_start)
-            .and_then(|value| value.checked_add(entry_offset as usize))
-            .ok_or_else(|| WinedroidError::new("resource entry offset overflow"))?;
+        };
         let resource_id = (package_id << 24) | (u32::from(type_id) << 16) | entry_index;
         let resource = read_value_entry(
             data,
@@ -1298,28 +1417,13 @@ fn resolve_value_candidate_in_type(
         return Ok(None);
     }
 
-    let entry_count = read_u32(data, type_offset + 12)?;
-    let entries_start = read_u32(data, type_offset + 16)? as usize;
+    let entries = TypeEntries::read(data, type_offset, header)?;
     let target_entry_index = resource_id & 0xffff;
     let config = read_type_config(data, type_offset, header)?;
 
-    if target_entry_index >= entry_count {
+    let Some(entry_base) = entries.find(data, target_entry_index)? else {
         return Ok(None);
-    }
-
-    let entry_offset_offset =
-        type_offset + header.header_size as usize + target_entry_index as usize * 4;
-    require_range(data, entry_offset_offset, 4, "resource entry offset")?;
-    let entry_offset = read_u32(data, entry_offset_offset)?;
-
-    if entry_offset == NO_ENTRY {
-        return Ok(None);
-    }
-
-    let entry_base = type_offset
-        .checked_add(entries_start)
-        .and_then(|value| value.checked_add(entry_offset as usize))
-        .ok_or_else(|| WinedroidError::new("resource entry offset overflow"))?;
+    };
 
     if entry_base >= type_end {
         return Err(WinedroidError::new(format!(
@@ -1370,11 +1474,7 @@ fn read_value_entry(
     type_id: u8,
     resource_id: u32,
 ) -> Result<ResourceValue> {
-    require_range(data, entry_base, 8, "resource entry")?;
-
-    let entry_size = read_u16(data, entry_base)? as usize;
-    let flags = read_u16(data, entry_base + 2)?;
-    let key_index = read_u32(data, entry_base + 4)?;
+    let entry_header = read_entry_header(data, entry_base)?;
 
     if type_id == 0 {
         return Err(WinedroidError::new(format!(
@@ -1383,9 +1483,20 @@ fn read_value_entry(
     }
 
     let type_name = type_strings.required(u32::from(type_id - 1))?;
-    let key_name = key_strings.required(key_index)?;
+    let key_name = key_strings.required(entry_header.key_index)?;
 
-    if flags & ENTRY_FLAG_COMPLEX != 0 {
+    if let Some((compact_type, compact_data)) = entry_header.compact_value {
+        return Ok(ResourceValue {
+            resource_id,
+            type_name,
+            key_name,
+            value: parse_resource_primitive(compact_type, compact_data, global_strings)?,
+        });
+    }
+
+    let entry_size = read_u16(data, entry_base)? as usize;
+
+    if entry_header.flags & ENTRY_FLAG_COMPLEX != 0 {
         let bag = read_complex_resource_bag(data, entry_base, type_end, global_strings)?;
         let value = if is_array_type_name(&type_name) {
             ResourcePrimitive::Array(bag.entries.into_iter().map(|entry| entry.value).collect())
@@ -2738,6 +2849,157 @@ mod tests {
         chunk.push(value_type);
         push_u32(&mut chunk, value);
         chunk
+    }
+
+    fn type_chunk_with_layout(
+        type_flags: u8,
+        offsets: Vec<u8>,
+        entry_count: u32,
+        entries: Vec<u8>,
+    ) -> Vec<u8> {
+        let header_size = 20usize;
+        let entries_start = header_size + offsets.len();
+        let chunk_size = entries_start + entries.len();
+        let mut chunk = Vec::new();
+        push_u16(&mut chunk, RES_TABLE_TYPE_TYPE);
+        push_u16(&mut chunk, header_size as u16);
+        push_u32(&mut chunk, chunk_size as u32);
+        chunk.push(0x01);
+        chunk.push(type_flags);
+        push_u16(&mut chunk, 0);
+        push_u32(&mut chunk, entry_count);
+        push_u32(&mut chunk, entries_start as u32);
+        chunk.extend(offsets);
+        chunk.extend(entries);
+        chunk
+    }
+
+    fn full_entry(value_type: u8, value: u32) -> Vec<u8> {
+        let mut entry = Vec::new();
+        push_u16(&mut entry, 8);
+        push_u16(&mut entry, 0);
+        push_u32(&mut entry, 0);
+        push_u16(&mut entry, 8);
+        entry.push(0);
+        entry.push(value_type);
+        push_u32(&mut entry, value);
+        entry
+    }
+
+    fn compact_type_chunk(value_type: u8, value: u32) -> Vec<u8> {
+        let mut offsets = Vec::new();
+        push_u32(&mut offsets, 0);
+        let mut entries = Vec::new();
+        push_u16(&mut entries, 0);
+        push_u16(
+            &mut entries,
+            ENTRY_FLAG_COMPACT | (u16::from(value_type) << 8),
+        );
+        push_u32(&mut entries, value);
+        type_chunk_with_layout(0, offsets, 1, entries)
+    }
+
+    fn sparse_type_chunk(entry_index: u16, value_type: u8, value: u32) -> Vec<u8> {
+        let mut offsets = Vec::new();
+        push_u16(&mut offsets, entry_index);
+        push_u16(&mut offsets, 0);
+        type_chunk_with_layout(TYPE_FLAG_SPARSE, offsets, 1, full_entry(value_type, value))
+    }
+
+    fn offset16_type_chunk(value_type: u8, value: u32) -> Vec<u8> {
+        let mut offsets = Vec::new();
+        push_u16(&mut offsets, NO_ENTRY_OFFSET16);
+        push_u16(&mut offsets, 0);
+        type_chunk_with_layout(
+            TYPE_FLAG_OFFSET16,
+            offsets,
+            2,
+            full_entry(value_type, value),
+        )
+    }
+
+    fn color_table(type_chunk: Vec<u8>) -> ResourceTable {
+        ResourceTable::parse(minimal_resource_table_with_type_chunks(
+            string_pool(&[]),
+            "color",
+            "background",
+            vec![type_chunk],
+        ))
+        .expect("table should parse")
+    }
+
+    // cite: frameworks-base ResourceTypes.h#ResTable_entry, FLAG_COMPACT, is_compact, key, value
+    #[test]
+    fn compact_entry_resolves_inline_color_value() {
+        let table = color_table(compact_type_chunk(VALUE_TYPE_FIRST_COLOR_INT, 0x3400_0000));
+
+        assert_eq!(
+            table
+                .find_resource_id("color", "background")
+                .expect("find_resource_id should succeed"),
+            Some(0x7f01_0000)
+        );
+        assert_eq!(
+            table
+                .resolve_value_for_config(0x7f01_0000, ResourceResolutionConfig::default())
+                .expect("resolve_value_for_config should succeed")
+                .map(|resource| resource.value),
+            Some(ResourcePrimitive::Color(0x3400_0000))
+        );
+    }
+
+    // cite: frameworks-base TypeWrappers.cpp#TypeVariant::iterator::operator*
+    // cite: frameworks-base ResourceTypes.h#ResTable_sparseTypeEntry
+    #[test]
+    fn sparse_type_resolves_entry_by_index_and_skips_absent_indices() {
+        let table = color_table(sparse_type_chunk(
+            5,
+            VALUE_TYPE_FIRST_COLOR_INT,
+            0xff00_0005,
+        ));
+
+        assert_eq!(
+            table
+                .find_resource_id("color", "background")
+                .expect("find_resource_id should succeed"),
+            Some(0x7f01_0005)
+        );
+        assert_eq!(
+            table
+                .resolve_value_for_config(0x7f01_0005, ResourceResolutionConfig::default())
+                .expect("resolve_value_for_config should succeed")
+                .map(|resource| resource.value),
+            Some(ResourcePrimitive::Color(0xff00_0005))
+        );
+        assert!(table
+            .resolve_value_for_config(0x7f01_0004, ResourceResolutionConfig::default())
+            .expect("resolve_value_for_config should succeed")
+            .is_none());
+    }
+
+    // cite: frameworks-base TypeWrappers.cpp#TypeVariant::iterator::operator*
+    // cite: frameworks-base ResourceTypes.h#offset_from16
+    #[test]
+    fn offset16_type_skips_no_entry_and_scales_offsets_by_four() {
+        let table = color_table(offset16_type_chunk(VALUE_TYPE_FIRST_COLOR_INT, 0xff00_0001));
+
+        assert_eq!(
+            table
+                .find_resource_id("color", "background")
+                .expect("find_resource_id should succeed"),
+            Some(0x7f01_0001)
+        );
+        assert_eq!(
+            table
+                .resolve_value_for_config(0x7f01_0001, ResourceResolutionConfig::default())
+                .expect("resolve_value_for_config should succeed")
+                .map(|resource| resource.value),
+            Some(ResourcePrimitive::Color(0xff00_0001))
+        );
+        assert!(table
+            .resolve_value_for_config(0x7f01_0000, ResourceResolutionConfig::default())
+            .expect("resolve_value_for_config should succeed")
+            .is_none());
     }
 
     fn array_type_chunk(values: &[(u8, u32)]) -> Vec<u8> {
