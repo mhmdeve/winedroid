@@ -1,0 +1,156 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  native:
+    name: Native - ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            artifact: winedroid-linux-x86_64
+            binary: target/release/winedroid
+            archive: tar.gz
+            asset: winedroid-linux-x86_64.tar.gz
+          - name: macos-arm64
+            os: macos-14
+            artifact: winedroid-macos-arm64
+            binary: target/release/winedroid
+            archive: tar.gz
+            asset: winedroid-macos-arm64.tar.gz
+          - name: macos-x86_64
+            os: macos-13
+            artifact: winedroid-macos-x86_64
+            binary: target/release/winedroid
+            archive: tar.gz
+            asset: winedroid-macos-x86_64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake ninja-build pkg-config libfontconfig1-dev libfreetype6-dev libx11-dev libxkbcommon-dev libwayland-dev libegl1-mesa-dev libgles2-mesa-dev libasound2-dev
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew update
+          brew install pkg-config
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build native release
+        run: cargo build --release --locked --bin winedroid
+
+      - name: Package native binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          staging="dist/winedroid"
+          mkdir -p "$staging"
+          install -m 0755 "${{ matrix.binary }}" "$staging/winedroid"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "$staging/"
+          tar -C dist -czf "${{ matrix.asset }}" winedroid
+          sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+
+      - name: Upload native build
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            ${{ matrix.asset }}
+            ${{ matrix.asset }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  web:
+    name: WebAssembly
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 3.1.64
+          actions-cache-folder: emsdk-cache
+
+      - name: Install Rust and WASM target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-emscripten
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build browser distribution
+        run: scripts/build_web.sh
+
+      - name: Package browser distribution
+        run: |
+          set -euo pipefail
+          test -s web/dist/winedroid.js
+          test -s web/dist/winedroid_web.wasm
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md web/dist/
+          tar -C web -czf winedroid-web.tar.gz dist
+          shasum -a 256 winedroid-web.tar.gz > winedroid-web.tar.gz.sha256
+
+      - name: Upload browser build
+        uses: actions/upload-artifact@v4
+        with:
+          name: winedroid-web
+          path: |
+            winedroid-web.tar.gz
+            winedroid-web.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish release assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [native, web]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --generate-notes
